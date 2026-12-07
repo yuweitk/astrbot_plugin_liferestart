@@ -7,6 +7,7 @@ import random
 import os
 import json
 import asyncio
+import tempfile
 
 @register("liferestart", "AstrBot", "人生重开模拟器", "1.1.0")
 class LifeRestartPlugin(Star):
@@ -128,6 +129,29 @@ class LifeRestartPlugin(Star):
         life.setPropertyhandler(self.genp)
         return life
 
+    def _compress_image(self, path: str, limit: int = 4_500_000) -> str:
+        """QQ 官机图片上传有大小限制；超限时压缩成长图 JPEG。"""
+        try:
+            if not path or not os.path.isfile(path) or os.path.getsize(path) <= limit:
+                return path
+            from PIL import Image as PILImage
+
+            image = PILImage.open(path)
+            for width in (700, 600, 500):
+                if width > image.width:
+                    width = image.width
+                height = max(1, int(image.height * width / image.width))
+                resized = image.resize((width, height), PILImage.LANCZOS)
+                for quality in (70, 60, 50):
+                    fd, out = tempfile.mkstemp(suffix=".jpg")
+                    os.close(fd)
+                    resized.save(out, quality=quality, optimize=True)
+                    if os.path.getsize(out) <= limit:
+                        return out
+            return path
+        except Exception:
+            return path
+
     async def _direct_image(self, event: AstrMessageEvent) -> None:
         """保留原随机直接出图逻辑。"""
         try:
@@ -154,6 +178,7 @@ class LifeRestartPlugin(Star):
             all_text += life.property.gensummary()
             all_text += "\n================================"
             url = await self.text_to_image(all_text)
+            url = self._compress_image(url)
             await event.send(MessageChain([Image(file=url)]))
         except Exception as e:
             await event.send(MessageChain([Plain(f"发生错误：{e}")]))
