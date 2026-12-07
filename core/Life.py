@@ -79,6 +79,9 @@ class Life:
         returns: information splited by day
         '''
         while self._alive():
+            if self.property.AGE >= 500:
+                # 数据最高年龄附近没有强制死亡事件时，避免无限循环
+                break
             self.age.grow()
             for t in self.age.getTalents(): self.talent.addTalent(t)
             

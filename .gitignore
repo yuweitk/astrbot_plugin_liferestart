@@ -3,3 +3,7 @@ __pycache__/
 *.pyo
 .ruff_cache/
 .DS_Store
+data/backup_*/
+data/cmd_config.json
+data/t2i_templates/
+data/temp/

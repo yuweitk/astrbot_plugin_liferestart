@@ -23,7 +23,14 @@ class AgeManager:
         self._base = base
 
     def _getnow(self):
-        return AgeManager._ages[str(self._base.property.AGE)]
+        key = str(self._base.property.AGE)
+        if key in AgeManager._ages:
+            return AgeManager._ages[key]
+        # 新数据只到最高年龄；超过后沿用最后一岁的池子，避免长寿命直接崩
+        keys = sorted((int(k) for k in AgeManager._ages if str(k).lstrip("-").isdigit()))
+        if not keys:
+            return {"event": []}
+        return AgeManager._ages[str(min(max(keys), max(0, self._base.property.AGE)))]
     
     def getEvents(self) -> List[WeightedEvent]:
         now = self._getnow()
