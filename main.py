@@ -132,6 +132,25 @@ class LifeRestartPlugin(Star):
         base = str(getattr(event, "unified_msg_origin", "") or f"{event.get_sender_id()}:{getattr(getattr(event, 'message_obj', None), 'group_id', '')}")
         return f"{base}:{event.get_sender_id()}"
 
+    # 会话/昵称缓存上限：长期运行不清理会缓慢吃内存
+    CACHE_LIMIT = 300
+
+    def _prune_caches(self) -> None:
+        """只保留最近的若干局，优先淘汰已结束/非运行中的会话。"""
+        while len(self._sessions) > self.CACHE_LIMIT:
+            victim = None
+            for key, state in self._sessions.items():
+                if isinstance(state, dict) and state.get("running"):
+                    continue
+                victim = key
+                break
+            if victim is None:
+                break
+            self._sessions.pop(victim, None)
+        for store in (self._origin_names, self._origin_msg_ids):
+            while len(store) > self.CACHE_LIMIT:
+                store.pop(next(iter(store)), None)
+
     @staticmethod
     def _button(label: str, button_id: str, data: dict, style=None):
         return Button(
@@ -438,6 +457,7 @@ class LifeRestartPlugin(Star):
                 "origin_msg_id": self._origin_msg_ids.get(key, ""),
             }
             self._sessions[key] = state
+            self._prune_caches()
             await self._send_life_result(event, state)
         except Exception as e:
             await event.send(MessageChain([Plain(f"发生错误：{e}")]))
@@ -462,6 +482,7 @@ class LifeRestartPlugin(Star):
             "gid": uuid.uuid4().hex[:8],
             "origin_msg_id": self._origin_msg_ids.get(key, ""),
         }
+        self._prune_caches()
         await self._send_talent_card(event)
 
     async def _send_talent_card(self, event: AstrMessageEvent) -> None:
@@ -1024,4 +1045,5 @@ class LifeRestartPlugin(Star):
         key = self._session_key(event)
         self._origin_msg_ids[key] = str(getattr(event.message_obj, "message_id", "") or "")
         self._origin_names[key] = event.get_sender_name() or "你"
+        self._prune_caches()
         await self._send_mode_card(event)

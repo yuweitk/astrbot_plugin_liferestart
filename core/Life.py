@@ -74,6 +74,18 @@ class Life:
     def _alive(self): 
         return self.property.LIF > 0
 
+    # 体质归零后的「油尽灯枯」判定
+    FRAILTY_BASE = 0.05        # 起始年死亡概率
+    FRAILTY_PER_YEAR = 0.006   # 每大一岁再增加的死亡概率
+    FRAILTY_MAX = 0.75         # 封顶，避免必死导致体验生硬
+
+    def frailty_chance(self) -> float:
+        """体质为 0 时的年度死亡概率；体质 > 0 返回 0"""
+        if self.property.STR > 0:
+            return 0.0
+        age = max(0, self.property.AGE)
+        return min(self.FRAILTY_MAX, self.FRAILTY_BASE + self.FRAILTY_PER_YEAR * age)
+
     def run(self) -> Iterator[List[str]]:
         '''
         returns: information splited by day
@@ -84,6 +96,13 @@ class Life:
                 break
             self.age.grow()
             for t in self.age.getTalents(): self.talent.addTalent(t)
+
+            # 体质被扣光的人撑不了太久：按年龄递增的概率判定身故。
+            # 放在事件结算之前，这样「油尽灯枯」这一世就到此为止。
+            if self.property.STR <= 0 and self._rnd.random() < self.frailty_chance():
+                self.property.LIF = 0
+                yield list(itertools.chain(self._prefix(), ['【体质亏空，你油尽灯枯，撒手人寰。】']))
+                return
             
             tal_log = self.talent.updateTalent()
             evt_log = self.event.runEvents(self.age.getEvents())
