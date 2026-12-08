@@ -42,6 +42,10 @@ def _is_qq_c2c(event) -> bool:
 # 单个属性可分配的上限
 ATTR_MAX = 20
 
+# 属性按钮的固定行分组（闭区间），行顺序即展示顺序。
+# 第一行只有 0；其余每行 5 个：1-5 / 6-10 / 11-15 / 16-20。
+ATTR_ROW_GROUPS = ((0, 0), (1, 5), (6, 10), (11, 15), (16, 20))
+
 
 @register("liferestart", "AstrBot", "人生重开模拟器", "1.1.0")
 class LifeRestartPlugin(Star):
@@ -615,19 +619,23 @@ class LifeRestartPlugin(Star):
             "也可以一次回复四个数字，例如总点数 20 时：`5 5 5 5`；点错可直接重发四个数字覆盖。",
         ]
         # 属性单次可分配 0~20（总点数上限 20，负天赋会压低，正天赋可超过）。
-        # 只生成当前真正可选的档位，避免给出点了会报错的按钮。
-        buttons = [
-            self._button(
-                str(i),
-                f"lr_av_{i}",
-                {"lr": "alloc", "v": i, "g": state["gid"]},
-                Button.Style.PRIMARY if i == 0 else Button.Style.DEFAULT,
-            )
-            for i in range(min_value, max_value + 1)
-        ]
+        # 按固定行分组排布；只生成当前真正可选的档位，避免给出点了会报错的按钮。
         rows: list[ActionRow] = []
-        for start in range(0, len(buttons), 7):
-            rows.append(ActionRow(buttons=buttons[start : start + 7]))
+        for lo, hi in ATTR_ROW_GROUPS:
+            if hi < min_value or lo > max_value:
+                # 整段都不可选，整行不生成
+                continue
+            row_buttons = [
+                self._button(
+                    str(i),
+                    f"lr_av_{i}",
+                    {"lr": "alloc", "v": i, "g": state["gid"]},
+                    Button.Style.PRIMARY if i == 0 else Button.Style.DEFAULT,
+                )
+                for i in range(max(lo, min_value), min(hi, max_value) + 1)
+            ]
+            if row_buttons:
+                rows.append(ActionRow(buttons=row_buttons))
         await self._send_card(event, "\n".join(lines), rows)
 
     def _apply_alloc_value(self, state: dict, value: int) -> tuple[bool, str]:
