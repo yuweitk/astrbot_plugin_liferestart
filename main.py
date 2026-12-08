@@ -39,6 +39,10 @@ def _is_qq_c2c(event) -> bool:
         return False
 
 
+# 单个属性可分配的上限
+ATTR_MAX = 20
+
+
 @register("liferestart", "AstrBot", "人生重开模拟器", "1.1.0")
 class LifeRestartPlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -593,8 +597,8 @@ class LifeRestartPlugin(Star):
             return
         key, label = labels[idx]
         rest = len(labels) - idx - 1
-        min_value = max(0, left - 10 * rest)
-        max_value = min(10, left)
+        min_value = max(0, left - ATTR_MAX * rest)
+        max_value = min(ATTR_MAX, left)
         lines = [
             "## 分配属性",
             "",
@@ -610,8 +614,20 @@ class LifeRestartPlugin(Star):
             f"依次分配：现在选 **{label}**（{min_value}~{max_value}）",
             "也可以一次回复四个数字，例如总点数 20 时：`5 5 5 5`；点错可直接重发四个数字覆盖。",
         ]
-        buttons = [self._button(str(i), f"lr_av_{i}", {"lr": "alloc", "v": i, "g": state["gid"]}) for i in range(10)]
-        rows = [ActionRow(buttons=buttons[:5]), ActionRow(buttons=buttons[5:])]
+        # 属性单次可分配 0~20（总点数上限 20，负天赋会压低，正天赋可超过）。
+        # 只生成当前真正可选的档位，避免给出点了会报错的按钮。
+        buttons = [
+            self._button(
+                str(i),
+                f"lr_av_{i}",
+                {"lr": "alloc", "v": i, "g": state["gid"]},
+                Button.Style.PRIMARY if i == 0 else Button.Style.DEFAULT,
+            )
+            for i in range(min_value, max_value + 1)
+        ]
+        rows: list[ActionRow] = []
+        for start in range(0, len(buttons), 7):
+            rows.append(ActionRow(buttons=buttons[start : start + 7]))
         await self._send_card(event, "\n".join(lines), rows)
 
     def _apply_alloc_value(self, state: dict, value: int) -> tuple[bool, str]:
@@ -624,8 +640,8 @@ class LifeRestartPlugin(Star):
         total = state["life"].property.total
         left = total - sum(alloc.values())
         rest = len(labels) - idx - 1
-        min_value = max(0, left - 10 * rest)
-        max_value = min(10, left)
+        min_value = max(0, left - ATTR_MAX * rest)
+        max_value = min(ATTR_MAX, left)
         if value < min_value or value > max_value:
             return False, f"当前 {labels[idx]} 只能选 {min_value}~{max_value}。"
         alloc[key] = value
@@ -643,8 +659,8 @@ class LifeRestartPlugin(Star):
             key = labels[idx]
             left = total - sum(alloc.values())
             rest = len(labels) - idx - 1
-            min_value = max(0, left - 10 * rest)
-            max_value = min(10, left)
+            min_value = max(0, left - ATTR_MAX * rest)
+            max_value = min(ATTR_MAX, left)
             if value < min_value or value > max_value:
                 return False, f"{labels[idx]} 只能选 {min_value}~{max_value}。"
             alloc[key] = value
