@@ -19,11 +19,20 @@ from astrbot.api.star import Context, Star, register
 from astrbot.api.message_components import ActionRow, Button, File, Image, Plain
 from .core.Life import Life
 from .core.Utils import parseCondition
+from .image_hosting import (
+    CosImageHosting,
+    from_plugin_config,
+    upload_with_fallback,
+)
 
 @register("liferestart", "AstrBot", "人生重开模拟器", "1.1.0")
 class LifeRestartPlugin(Star):
-    def __init__(self, context: Context):
+    def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
+        self.config = config or {}
+        self._hosting = CosImageHosting(
+            from_plugin_config(self.config), tag="liferestart"
+        )
         
         self.data_dir = os.path.join(os.path.dirname(__file__), "data")
         os.makedirs(self.data_dir, exist_ok=True)
@@ -150,7 +159,21 @@ class LifeRestartPlugin(Star):
             raise RuntimeError("QQ 官方 Bot API 未就绪")
         return api
 
-    async def _upload_image(self, event: AstrMessageEvent, img_path: str) -> tuple[str, str]:
+    async def _upload_image(
+        self, event: AstrMessageEvent, img_path: str
+    ) -> tuple[str, str]:
+        """QQ 临时素材优先；满额/失败时回退 COS 签名 URL（可在插件配置里关）"""
+        data = Path(img_path).read_bytes()
+        suffix = Path(img_path).suffix.lower() or ".jpg"
+
+        async def _qq() -> tuple[str, str]:
+            return await self._upload_qq_image(event, img_path)
+
+        return await upload_with_fallback(
+            self._hosting, _qq, data, suffix, tag="liferestart"
+        )
+
+    async def _upload_qq_image(self, event: AstrMessageEvent, img_path: str) -> tuple[str, str]:
         data = Path(img_path).read_bytes()
         if len(data) > 10 * 1024 * 1024:
             raise RuntimeError("图片超过 10MB")
