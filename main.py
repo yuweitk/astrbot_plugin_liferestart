@@ -1,13 +1,24 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import random
+import re
+import tempfile
+import uuid
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+from astrbot.api import logger
 from astrbot.api.event import filter, AstrMessageEvent, MessageChain, MessageEventResult
+from astrbot.api.event.filter import EventMessageType
 from astrbot.api.star import Context, Star, register
-from astrbot.api.message_components import ActionRow, Button, Image, Plain
+from astrbot.api.message_components import ActionRow, Button, File, Image, Plain
 from .core.Life import Life
 from .core.Utils import parseCondition
-import random
-import os
-import json
-import asyncio
-import tempfile
 
 @register("liferestart", "AstrBot", "人生重开模拟器", "1.1.0")
 class LifeRestartPlugin(Star):
@@ -23,6 +34,7 @@ class LifeRestartPlugin(Star):
             raise
 
         self._sessions: dict[str, dict] = {}
+        self._origin_msg_ids: dict[str, str] = {}
         self._achievements: dict[str, dict] = {}
         try:
             with open(os.path.join(self.data_dir, "achievement.json"), encoding="utf8") as fp:
@@ -91,7 +103,8 @@ class LifeRestartPlugin(Star):
     # ── 互动模式 ──
 
     def _session_key(self, event: AstrMessageEvent) -> str:
-        return str(getattr(event, "unified_msg_origin", "") or f"{event.get_sender_id()}:{getattr(getattr(event, 'message_obj', None), 'group_id', '')}")
+        base = str(getattr(event, "unified_msg_origin", "") or f"{event.get_sender_id()}:{getattr(getattr(event, 'message_obj', None), 'group_id', '')}")
+        return f"{base}:{event.get_sender_id()}"
 
     @staticmethod
     def _button(label: str, button_id: str, data: dict, style=None):
@@ -102,7 +115,17 @@ class LifeRestartPlugin(Star):
             style=style or Button.Style.DEFAULT,
         )
 
+    @staticmethod
+    def _mention(event: AstrMessageEvent) -> str:
+        try:
+            return f"<@{event.get_sender_id()}>"
+        except Exception:
+            return ""
+
     async def _send_card(self, event: AstrMessageEvent, text: str, rows=None) -> None:
+        mention = self._mention(event)
+        if mention and mention not in text:
+            text = f"{mention}\n{text}"
         chain = MessageChain(chain=[Plain(text)] + list(rows or []))
         chain.use_markdown(True)
         try:
@@ -110,9 +133,160 @@ class LifeRestartPlugin(Star):
         except Exception:
             await event.send(MessageChain([Plain(text)]))
 
+    @staticmethod
+    def _media_route(method: str, path: str, **params: Any) -> Any:
+        from botpy.http import Route
+
+        class MediaRoute(Route):
+            DOMAIN = "api.bot.qq.com"
+
+        return MediaRoute(method, path, **params)
+
+    def _bot_api(self, event: AstrMessageEvent) -> Any:
+        bot = getattr(event, "bot", None)
+        api = getattr(bot, "api", None)
+        if api is None:
+            raise RuntimeError("QQ 官方 Bot API 未就绪")
+        return api
+
+    async def _upload_image(self, event: AstrMessageEvent, img_path: str) -> str:
+        data = Path(img_path).read_bytes()
+        if len(data) > 10 * 1024 * 1024:
+            raise RuntimeError("图片超过 10MB")
+        suffix = Path(img_path).suffix.lower()
+        content_type = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(suffix)
+        if content_type is None:
+            raise RuntimeError(f"不支持的图片格式：{suffix}")
+        http = self._bot_api(event)._http
+        md5 = hashlib.md5(data).hexdigest()
+        prepare = await http.request(
+            self._media_route("POST", "/v2/media-images/prepare"),
+            json={
+                "file_name": Path(img_path).name,
+                "file_size": len(data),
+                "content_type": content_type,
+                "md5": md5,
+                "sha1": hashlib.sha1(data).hexdigest(),
+            },
+        )
+        timeout = aiohttp.ClientTimeout(total=60)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.put(
+                prepare["presigned_url"],
+                data=data,
+                headers={"Content-Type": content_type},
+            ) as response:
+                if response.status >= 300:
+                    raise RuntimeError(f"图片上传失败：HTTP {response.status}")
+                etag = str(response.headers.get("ETag") or "").strip('"') or md5
+        done = await http.request(
+            self._media_route("POST", "/v2/media-images/complete"),
+            json={"upload_id": prepare["upload_id"], "md5": etag},
+        )
+        return str(done["url"])
+
+    def _raw_keyboard(self, rows: list[list[dict]]) -> dict:
+        from astrbot.core.platform.button_interaction import encode_button_callback
+
+        out_rows = []
+        for row in rows:
+            buttons = []
+            for item in row:
+                button_id = str(item.get("id") or "lr")
+                token = encode_button_callback(button_id, item.get("data") or {})
+                buttons.append({
+                    "id": button_id,
+                    "render_data": {
+                        "label": str(item.get("label") or "")[:20],
+                        "visited_label": str(item.get("label") or "")[:20],
+                        "style": int(item.get("style", 0)),
+                    },
+                    "action": {"type": 1, "data": token, "permission": {"type": 2}},
+                })
+            if buttons:
+                out_rows.append({"buttons": buttons})
+        return {"content": {"rows": out_rows}}
+
+    async def _post_with_fallback(self, send_func: Any, **payload: Any) -> None:
+        try:
+            await send_func(**payload)
+            return
+        except Exception as exc:
+            text = str(exc)
+            retryable = (
+                "40034027" in text
+                or "不能回复消息" in text
+                or "msg_id" in text
+                or "事件不能回复" in text
+            )
+            if not retryable:
+                raise
+            logger.warning(f"[人生重来] 被动回复被拒（{text[:80]}），降级为主动消息重试")
+        retry_payload = dict(payload)
+        retry_payload.pop("event_id", None)
+        retry_payload.pop("msg_id", None)
+        retry_payload["msg_seq"] = random.randint(1, 10000)
+        await send_func(**retry_payload)
+
+    async def _send_markdown_one(
+        self,
+        event: AstrMessageEvent,
+        content: str,
+        buttons: list[list[dict]] | None = None,
+        fallback_image: str = "",
+        fallback_text: str = "",
+        reply_msg_id: str = "",
+    ) -> None:
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if raw is None:
+            raise RuntimeError("无法读取 QQ 消息上下文")
+        api = self._bot_api(event)
+        group_openid = getattr(raw, "group_openid", None)
+        author = getattr(raw, "author", None)
+        user_openid = getattr(raw, "user_openid", None) or getattr(author, "user_openid", None)
+        payload: dict[str, Any] = {
+            "markdown": {"content": content, "force_verify_image_resource": True},
+            "msg_type": 2,
+            "msg_seq": random.randint(1, 10000),
+        }
+        message_id = str(getattr(getattr(event, "message_obj", None), "message_id", None) or getattr(raw, "id", None) or "")
+        event_id = str(getattr(raw, "event_id", None) or "")
+        if not hasattr(self, "_reply_counts"):
+            self._reply_counts: dict[str, int] = {}
+        reply_key = event_id or message_id
+        passive_left = bool(reply_key) and self._reply_counts.get(reply_key, 0) < 5
+        if reply_msg_id:
+            payload["msg_id"] = reply_msg_id
+        elif passive_left:
+            if event_id and getattr(event, "is_button_interaction", lambda: False)():
+                payload["event_id"] = event_id
+            elif message_id:
+                payload["msg_id"] = message_id
+        if buttons:
+            keyboard = self._raw_keyboard(buttons)
+            if keyboard.get("content", {}).get("rows"):
+                payload["keyboard"] = keyboard
+        try:
+            if group_openid:
+                await self._post_with_fallback(api.post_group_message, group_openid=group_openid, **payload)
+            elif user_openid:
+                await self._post_with_fallback(api.post_c2c_message, openid=user_openid, **payload)
+            else:
+                raise RuntimeError("无法识别 QQ 会话场景")
+            if passive_left and reply_key:
+                self._reply_counts[reply_key] = self._reply_counts.get(reply_key, 0) + 1
+        except Exception:
+            raise
+        try:
+            event._has_send_oper = True
+        except Exception:
+            pass
+
     async def _send_mode_card(self, event: AstrMessageEvent) -> None:
+        name = event.get_sender_name() or "你"
         text = (
             "## 人生重来\n\n"
+            f"**玩家：{name}**\n\n"
             "**这一世，想怎么开始？**\n\n"
             "- `随缘一程`：直接随机生成完整人生长图\n"
             "- `亲自落笔`：挑选天赋、分配 20 点，再走完一生"
@@ -137,7 +311,8 @@ class LifeRestartPlugin(Star):
             from PIL import Image as PILImage
 
             image = PILImage.open(path)
-            for width in (700, 600, 500):
+            widths = (1400, 1200, 1000, 800) if image.width >= 1200 else (700, 600, 500)
+            for width in widths:
                 if width > image.width:
                     width = image.width
                 height = max(1, int(image.height * width / image.width))
@@ -153,35 +328,33 @@ class LifeRestartPlugin(Star):
             return path
 
     async def _direct_image(self, event: AstrMessageEvent) -> None:
-        """保留原随机直接出图逻辑。"""
+        """随机一局，仍然发同一条「长图 + Markdown + 按钮」消息。"""
+        key = self._session_key(event)
+        old = self._sessions.get(key) or {}
+        if old.get("running"):
+            return
+        self._sessions[key] = {"running": True}
         try:
             life = self._new_life()
             if not life.choose():
                 await event.send(MessageChain([Plain("初始化人生失败，请稍后再试")]))
                 return
-            name = event.get_sender_name()
-            all_text = "你的命运正在重启....\n================================\n\n"
-            all_text += f"{name}本次重生的基本信息如下：\n\n【你的天赋】\n--------------------------------\n"
-            for i, t in enumerate(life.talent.talents, 1):
-                all_text += f"{i}. 天赋：【{t.name}】\n   效果：{t.desc}\n\n"
-            all_text += "【基础属性】\n--------------------------------\n"
-            all_text += (
-                f"颜值：{life.property.CHR}\n"
-                f"智力：{life.property.INT}\n"
-                f"体质：{life.property.STR}\n"
-                f"家境：{life.property.MNY}\n\n"
-            )
-            all_text += "【人生经历】\n================================\n"
-            res = life.run()
-            all_text += "\n\n".join("\n".join(x) for x in res)
-            all_text += "\n\n【人生总结】\n================================\n"
-            all_text += life.property.gensummary()
-            all_text += "\n================================"
-            url = await self.text_to_image(all_text)
-            url = self._compress_image(url)
-            await event.send(MessageChain([Image(file=url)]))
+            state = {
+                "life": life,
+                "events": list(life.run()),
+                "selected": list(life.talent.talents),
+                "stage": "done",
+                "name": event.get_sender_name() or "你",
+                "owner_id": str(event.get_sender_id()),
+                "gid": uuid.uuid4().hex[:8],
+                "origin_msg_id": self._origin_msg_ids.get(key, ""),
+            }
+            self._sessions[key] = state
+            await self._send_life_result(event, state)
         except Exception as e:
             await event.send(MessageChain([Plain(f"发生错误：{e}")]))
+        finally:
+            self._sessions[key]["running"] = False
 
     async def _start_interactive(self, event: AstrMessageEvent) -> None:
         life = self._new_life()
@@ -192,8 +365,12 @@ class LifeRestartPlugin(Star):
             "candidates": candidates,
             "selected": [],
             "alloc": {"CHR": 0, "INT": 0, "STR": 0, "MNY": 0},
+            "alloc_index": 0,
             "stage": "talent",
-            "name": event.get_sender_name(),
+            "name": event.get_sender_name() or "你",
+            "owner_id": str(event.get_sender_id()),
+            "gid": uuid.uuid4().hex[:8],
+            "origin_msg_id": self._origin_msg_ids.get(key, ""),
         }
         await self._send_talent_card(event)
 
@@ -203,8 +380,9 @@ class LifeRestartPlugin(Star):
             await event.send(MessageChain([Plain("这一局已经结束，请重新发送「人生重来」。")]))
             return
         selected = state["selected"]
-        lines = ["## 选择天赋", "", "请选择 **3** 个天赋。点选/取消，选满后进入属性分配。", ""]
-        for i, t in enumerate(state["candidates"], 1):
+        name = state.get("name") or "你"
+        lines = ["## 选择天赋", "", f"**玩家：{name}**", "请选择 **3** 个天赋。一次回复三个数字，例如：`0 3 7`；点错可直接再发三个数字覆盖。", ""]
+        for i, t in enumerate(state["candidates"]):
             mark = "✅" if t.id in selected else "▫️"
             lines.append(f"{mark} **{i}. {t.name}**  \n　{t.desc}")
         lines.append("")
@@ -213,8 +391,8 @@ class LifeRestartPlugin(Star):
             lines.append("已选：" + "、".join(t.name for t in state["selected"]))
         rows = []
         buttons = []
-        for i, t in enumerate(state["candidates"], 1):
-            buttons.append(self._button(f"{i}.{t.name}", f"lr_t_{t.id}", {"lr": "talent", "id": t.id}, Button.Style.PRIMARY if t.id in selected else Button.Style.DEFAULT))
+        for i, t in enumerate(state["candidates"]):
+            buttons.append(self._button(str(i), f"lr_t_{i}", {"lr": "talent", "idx": i, "g": state["gid"]}, Button.Style.PRIMARY if t.id in selected else Button.Style.DEFAULT))
             if len(buttons) == 5:
                 rows.append(ActionRow(buttons=buttons))
                 buttons = []
@@ -222,32 +400,54 @@ class LifeRestartPlugin(Star):
             rows.append(ActionRow(buttons=buttons))
         await self._send_card(event, "\n".join(lines), rows)
 
-    async def _on_talent(self, event: AstrMessageEvent, tid: int) -> None:
-        state = self._sessions.get(self._session_key(event))
-        if not state:
-            await event.send(MessageChain([Plain("这一局已经结束，请重新发送「人生重来」。")]))
-            return
+    def _toggle_talent(self, state: dict, idx: int) -> tuple[bool, str]:
+        if idx < 0 or idx >= len(state["candidates"]):
+            return False, "天赋序号超出范围。"
+        candidate = state["candidates"][idx]
+        tid = candidate.id
         life = state["life"]
-        candidate = next((t for t in state["candidates"] if t.id == tid), None)
-        if candidate is None:
-            return
         selected = state["selected"]
         if candidate in selected:
             selected.remove(candidate)
             life.talent.talents = [t for t in life.talent.talents if t.id != tid]
-            await self._send_talent_card(event)
-            return
+            return True, ""
         if len(selected) >= 3:
-            await event.send(MessageChain([Plain("已经选满 3 个天赋了；再点一次已选天赋可以取消。")]))
-            return
+            return False, "已经选满 3 个天赋了；再选一次已选天赋可以取消。"
         if any(candidate.isExclusiveWith(t) for t in selected):
-            await event.send(MessageChain([Plain(f"「{candidate.name}」和已选天赋互斥，换一个吧。")]))
-            return
+            return False, f"「{candidate.name}」和已选天赋互斥，换一个吧。"
         selected.append(candidate)
         life.talent.addTalent(candidate)
-        if len(selected) == 3:
+        return True, ""
+
+    def _replace_talents(self, state: dict, indices: list[int]) -> tuple[bool, str]:
+        if len(indices) != 3:
+            return False, "请一次回复三个不同的天赋序号，例如：`0 3 7`。"
+        if len(set(indices)) != 3:
+            return False, "三个天赋序号不能重复。"
+        chosen = []
+        for idx in indices:
+            if idx < 0 or idx >= len(state["candidates"]):
+                return False, f"天赋序号 {idx} 超出范围。"
+            candidate = state["candidates"][idx]
+            if any(candidate.isExclusiveWith(t) for t in chosen):
+                return False, f"「{candidate.name}」和已选天赋互斥。"
+            chosen.append(candidate)
+        state["selected"] = chosen
+        state["life"].talent.talents = list(chosen)
+        return True, ""
+
+    async def _on_talent(self, event: AstrMessageEvent, idx: int, notify: bool = True) -> None:
+        state = self._sessions.get(self._session_key(event))
+        if not state:
+            await event.send(MessageChain([Plain("这一局已经结束，请重新发送「人生重来」。")]))
+            return
+        ok, msg = self._toggle_talent(state, idx)
+        if not ok:
+            await event.send(MessageChain([Plain(msg)]))
+            return
+        if len(state["selected"]) == 3:
             await self._begin_alloc(event)
-        else:
+        elif notify:
             await self._send_talent_card(event)
 
     async def _begin_alloc(self, event: AstrMessageEvent) -> None:
@@ -256,6 +456,7 @@ class LifeRestartPlugin(Star):
             return
         state["life"].talent.updateTalentProp()
         state["alloc"] = {"CHR": 0, "INT": 0, "STR": 0, "MNY": 0}
+        state["alloc_index"] = 0
         state["stage"] = "alloc"
         await self._send_alloc_card(event)
 
@@ -268,9 +469,21 @@ class LifeRestartPlugin(Star):
         total = life.property.total
         used = sum(alloc.values())
         left = total - used
+        idx = int(state.get("alloc_index", 0))
+        name = state.get("name") or "你"
+        labels = [("CHR", "颜值"), ("INT", "智力"), ("STR", "体质"), ("MNY", "家境")]
+        if idx >= len(labels):
+            if used == total:
+                await self._send_confirm_card(event)
+            return
+        key, label = labels[idx]
+        rest = len(labels) - idx - 1
+        min_value = max(0, left - 10 * rest)
+        max_value = min(10, left)
         lines = [
             "## 分配属性",
             "",
+            f"**玩家：{name}**",
             f"**可分配：{total} 点**（基础 20 + 天赋加成）",
             f"**剩余：{left} 点**",
             "",
@@ -279,99 +492,267 @@ class LifeRestartPlugin(Star):
             f"- 体质：{alloc['STR']}",
             f"- 家境：{alloc['MNY']}",
             "",
-            "每项 0~10；分配完点「落笔」。",
+            f"依次分配：现在选 **{label}**（{min_value}~{max_value}）",
+            "也可以一次回复四个数字，例如总点数 20 时：`5 5 5 5`；点错可直接重发四个数字覆盖。",
         ]
-        labels = [("CHR", "颜值"), ("INT", "智力"), ("STR", "体质"), ("MNY", "家境")]
-        buttons = []
-        for key, label in labels:
-            buttons.append(self._button(f"{label} -", f"lr_a_{key}_m", {"lr": "alloc", "k": key, "d": -1}))
-            buttons.append(self._button(f"{label} +", f"lr_a_{key}_p", {"lr": "alloc", "k": key, "d": 1}))
-        buttons.append(self._button("落笔", "lr_confirm", {"lr": "confirm"}, Button.Style.SUCCESS))
-        rows = []
-        while buttons:
-            rows.append(ActionRow(buttons=buttons[:5]))
-            buttons = buttons[5:]
+        buttons = [self._button(str(i), f"lr_av_{i}", {"lr": "alloc", "v": i, "g": state["gid"]}) for i in range(10)]
+        rows = [ActionRow(buttons=buttons[:5]), ActionRow(buttons=buttons[5:])]
         await self._send_card(event, "\n".join(lines), rows)
 
-    async def _on_alloc(self, event: AstrMessageEvent, key: str, delta: int) -> None:
-        state = self._sessions.get(self._session_key(event))
-        if not state:
-            return
-        if key not in state["alloc"]:
-            return
+    def _apply_alloc_value(self, state: dict, value: int) -> tuple[bool, str]:
+        labels = ["CHR", "INT", "STR", "MNY"]
+        idx = int(state.get("alloc_index", 0))
+        if idx >= len(labels):
+            return False, "属性点已经分配完了。"
+        key = labels[idx]
         alloc = state["alloc"]
         total = state["life"].property.total
         left = total - sum(alloc.values())
-        new_value = alloc[key] + delta
-        if new_value < 0 or new_value > 10:
-            await event.send(MessageChain([Plain("每项属性只能在 0~10 之间。")]))
+        rest = len(labels) - idx - 1
+        min_value = max(0, left - 10 * rest)
+        max_value = min(10, left)
+        if value < min_value or value > max_value:
+            return False, f"当前 {labels[idx]} 只能选 {min_value}~{max_value}。"
+        alloc[key] = value
+        state["alloc_index"] = idx + 1
+        return True, ""
+
+    def _apply_alloc_values(self, state: dict, values: list[int], reset: bool = False) -> tuple[bool, str]:
+        labels = ["CHR", "INT", "STR", "MNY"]
+        alloc = {"CHR": 0, "INT": 0, "STR": 0, "MNY": 0} if reset else dict(state["alloc"])
+        idx = 0 if reset else int(state.get("alloc_index", 0))
+        total = state["life"].property.total
+        for value in values:
+            if idx >= len(labels):
+                break
+            key = labels[idx]
+            left = total - sum(alloc.values())
+            rest = len(labels) - idx - 1
+            min_value = max(0, left - 10 * rest)
+            max_value = min(10, left)
+            if value < min_value or value > max_value:
+                return False, f"{labels[idx]} 只能选 {min_value}~{max_value}。"
+            alloc[key] = value
+            idx += 1
+        state["alloc"] = alloc
+        state["alloc_index"] = idx
+        return True, ""
+
+    async def _on_alloc_value(self, event: AstrMessageEvent, value: int) -> None:
+        state = self._sessions.get(self._session_key(event))
+        if not state:
             return
-        if delta > 0 and left <= 0:
-            await event.send(MessageChain([Plain("点数已经用完了。")]))
+        ok, msg = self._apply_alloc_value(state, value)
+        if not ok:
+            await event.send(MessageChain([Plain(msg)]))
             return
-        alloc[key] = new_value
-        await self._send_alloc_card(event)
+        if int(state.get("alloc_index", 0)) >= 4:
+            await self._send_confirm_card(event)
+
+    async def _send_confirm_card(self, event: AstrMessageEvent) -> None:
+        state = self._sessions.get(self._session_key(event))
+        if not state:
+            return
+        state["stage"] = "confirm"
+        life = state["life"]
+        alloc = state["alloc"]
+        p = life.property
+        name = state.get("name") or "你"
+        text = (
+            "## 确认这一世\n\n"
+            f"**玩家：{name}**\n\n"
+            "**天赋**\n"
+            + "、".join(t.name for t in state["selected"])
+            + "\n\n**属性**\n"
+            + f"颜值 **{alloc['CHR']}**　智力 **{alloc['INT']}**　体质 **{alloc['STR']}**　家境 **{alloc['MNY']}**\n\n"
+            + f"总点数：**{p.total}**（基础 20 + 天赋加成）\n\n"
+            + "确认后开始这一世；点错可以重选天赋或重分属性。"
+        )
+        rows = [
+            ActionRow(buttons=[
+                self._button("确认转生", "lr_begin", {"lr": "begin", "g": state["gid"]}, Button.Style.SUCCESS),
+                self._button("重选天赋", "lr_retalent", {"lr": "retalent", "g": state["gid"]}),
+                self._button("重分属性", "lr_realloc", {"lr": "realloc", "g": state["gid"]}),
+            ]),
+        ]
+        await self._send_card(event, text, rows)
+
+    async def _build_life_image(self, state: dict) -> str:
+        rows = state.get("events") or []
+        if len(rows) <= 120:
+            path = await self.text_to_image(self._format_life(state), return_url=False)
+            return self._compress_image(path)
+        return await self._render_life_columns(state)
+
+    async def _send_life_result(self, event: AstrMessageEvent, state: dict) -> None:
+        life = state["life"]
+        try:
+            image_path = await self._build_life_image(state)
+            image_url = await self._upload_image(event, image_path)
+            img_w = img_h = 0
+            try:
+                from PIL import Image as PILImage
+
+                with PILImage.open(image_path) as raw:
+                    img_w, img_h = raw.size
+            except Exception:
+                pass
+            logger.info(f"[人生重来] 图片已上传：{image_url[:36]}… {img_w}x{img_h}")
+            md_image = f"![人生轨迹 #{img_w}px #{img_h}px]({image_url})"
+            mention_id = str(state.get("owner_id") or event.get_sender_id() or "")
+            mention = f"<@{mention_id}>" if mention_id else ""
+            content = (
+                f"{mention}\n\n"
+                f"## {state.get('name', '你')} 的人生已落幕\n\n"
+                f"{md_image}\n\n"
+                f"**天赋**：{'、'.join(t.name for t in life.talent.talents)}\n\n"
+                f"{life.property.gensummary()}"
+            )
+            buttons = [
+                [
+                    {"id": "lr_stats", "label": "查看统计", "data": {"lr": "stats"}, "style": 0},
+                    {"id": "lr_achv", "label": "查看成就", "data": {"lr": "achv"}, "style": 0},
+                ],
+                [
+                    {"id": "lr_restart", "label": "再次重开", "data": {"lr": "restart"}, "style": 4},
+                    {"id": "lr_direct", "label": "随缘一程", "data": {"lr": "direct"}, "style": 0},
+                ],
+            ]
+            await self._send_markdown_one(
+                event,
+                content,
+                buttons,
+                reply_msg_id=str(state.get("origin_msg_id") or ""),
+            )
+        except Exception as exc:
+            logger.error(f"[人生重来] 最终图文消息发送失败：{exc}")
+
+    async def _run_life(self, event: AstrMessageEvent) -> None:
+        state = self._sessions.get(self._session_key(event))
+        if not state or state.get("running"):
+            return
+        if state.get("stage") != "confirm":
+            return
+        alloc = state["alloc"]
+        life = state["life"]
+        if sum(alloc.values()) != life.property.total:
+            await event.send(MessageChain([Plain("属性点还没分配完，请重新来一局。")]))
+            return
+        state["running"] = True
+        try:
+            life.property.apply(alloc)
+            state["events"] = list(life.run())
+            state["stage"] = "done"
+            await self._send_life_result(event, state)
+        finally:
+            state["running"] = False
 
     async def _on_confirm(self, event: AstrMessageEvent) -> None:
         state = self._sessions.get(self._session_key(event))
         if not state:
             return
-        alloc = state["alloc"]
-        total = state["life"].property.total
-        if sum(alloc.values()) != total:
-            await event.send(MessageChain([Plain(f"还差 {total - sum(alloc.values())} 点没分配完。")]))
+        if sum(state["alloc"].values()) != state["life"].property.total:
+            await event.send(MessageChain([Plain("属性点还没分配完。")]))
             return
-        life = state["life"]
-        life.property.apply(alloc)
-        rows = list(life.run())
-        state["events"] = rows
-        state["stage"] = "done"
-        summary = life.property.gensummary()
-        body = self._format_life(state)
-        rows_buttons = [
-            ActionRow(buttons=[
-                self._button("查看统计", "lr_stats", {"lr": "stats"}),
-                self._button("查看成就", "lr_achv", {"lr": "achv"}),
-            ]),
-            ActionRow(buttons=[
-                self._button("再次重开", "lr_restart", {"lr": "restart"}, Button.Style.PRIMARY),
-                self._button("随缘一程", "lr_direct", {"lr": "direct"}, Button.Style.DEFAULT),
-            ]),
-        ]
-        await self._send_card(event, body, rows_buttons)
+        await self._run_life(event)
 
-    def _format_life(self, state: dict, limit: int = 2600) -> str:
+    async def _send_long_text(self, event: AstrMessageEvent, text: str) -> None:
+        """生图失败时只发一份完整 .md 文件，不再分条刷屏。"""
+        fd, path = tempfile.mkstemp(suffix=".md", prefix="life_")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                fp.write(text)
+            await event.send(MessageChain([File(name="完整人生.md", file=path)]))
+        except Exception:
+            await event.send(MessageChain([Plain("长图生成失败，完整轨迹暂时无法发送，请稍后重试。")]))
+
+    def _format_life(self, state: dict) -> str:
         life = state["life"]
-        name = state.get("name", "你")
-        lines = [f"## {name} 的人生", ""]
-        lines.append("**天赋**")
-        lines.append("、".join(t.name for t in life.talent.talents))
-        lines.append("")
-        lines.append("**人生轨迹**")
-        rows = state.get("events") or []
-        picked = rows[-16:] if len(rows) > 16 else rows
-        for row in picked:
-            if isinstance(row, (list, tuple)):
-                lines.append("\n".join(str(x) for x in row))
-            else:
-                lines.append(str(row))
-        lines.append("")
-        lines.append("**人生总结**")
-        lines.append(life.property.gensummary())
-        text = "\n".join(lines)
-        if len(text) > limit:
-            text = text[:limit] + "\n\n……（已截断）"
+        name = state.get("name", "你") or "你"
+        text = "你的命运正在重启....\n================================\n\n"
+        text += f"{name}本次重生的基本信息如下：\n\n【你的天赋】\n--------------------------------\n"
+        for i, t in enumerate(life.talent.talents, 1):
+            text += f"{i}. 天赋：【{t.name}】\n   效果：{t.desc}\n\n"
+        text += "【基础属性】\n--------------------------------\n"
+        text += (
+            f"颜值：{life.property.CHR}\n"
+            f"智力：{life.property.INT}\n"
+            f"体质：{life.property.STR}\n"
+            f"家境：{life.property.MNY}\n\n"
+        )
+        text += "【人生经历】\n================================\n"
+        text += "\n\n".join(
+            "\n".join(str(x) for x in row) if isinstance(row, (list, tuple)) else str(row)
+            for row in state.get("events") or []
+        )
+        text += "\n\n【人生总结】\n================================\n"
+        text += life.property.gensummary()
+        text += "\n================================"
         return text
+
+    def _life_columns(self, state: dict) -> tuple[str, str]:
+        life = state["life"]
+        name = state.get("name", "你") or "你"
+        rows = state.get("events") or []
+        mid = max(1, len(rows) // 2)
+        header = "你的命运正在重启....\n================================\n\n"
+        header += f"{name}本次重生的基本信息如下：\n\n【你的天赋】\n--------------------------------\n"
+        for i, t in enumerate(life.talent.talents, 1):
+            header += f"{i}. 天赋：【{t.name}】\n   效果：{t.desc}\n\n"
+        header += "【基础属性】\n--------------------------------\n"
+        header += (
+            f"颜值：{life.property.CHR}\n"
+            f"智力：{life.property.INT}\n"
+            f"体质：{life.property.STR}\n"
+            f"家境：{life.property.MNY}\n\n"
+        )
+        header += "【人生经历】\n================================\n"
+        left = header + "\n\n".join(
+            "\n".join(str(x) for x in row) if isinstance(row, (list, tuple)) else str(row)
+            for row in rows[:mid]
+        )
+        right = "【人生经历（续）】\n================================\n"
+        right += "\n\n".join(
+            "\n".join(str(x) for x in row) if isinstance(row, (list, tuple)) else str(row)
+            for row in rows[mid:]
+        )
+        right += "\n\n【人生总结】\n================================\n"
+        right += life.property.gensummary()
+        right += "\n================================"
+        return left, right
+
+    async def _render_life_columns(self, state: dict) -> str:
+        from PIL import Image as PILImage
+
+        left, right = self._life_columns(state)
+        paths = []
+        for text in (left, right):
+            path = await self.text_to_image(text, return_url=False)
+            paths.append(path)
+        images = [PILImage.open(path).convert("RGB") for path in paths]
+        width = sum(img.width for img in images)
+        height = max(img.height for img in images)
+        canvas = PILImage.new("RGB", (width, height), "white")
+        x = 0
+        for img in images:
+            canvas.paste(img, (x, 0))
+            x += img.width
+        fd, out = tempfile.mkstemp(suffix=".jpg")
+        os.close(fd)
+        canvas.save(out, quality=85, optimize=True)
+        return self._compress_image(out)
 
     async def _send_stats(self, event: AstrMessageEvent) -> None:
         state = self._sessions.get(self._session_key(event))
         if not state or state.get("stage") != "done":
-            await event.send(MessageChain([Plain("先走完一生，才能看统计。")]))
+            await event.send(MessageChain([Plain("你还没有完成一局，先走完一生才能看统计。")]))
             return
         life = state["life"]
         p = life.property
+        name = state.get("name") or "你"
         text = (
             "## 本世统计\n\n"
+            f"**玩家：{name}**\n\n"
             f"- 享年：**{p.AGE}**\n"
             f"- 颜值：**{p.CHR}**\n"
             f"- 智力：**{p.INT}**\n"
@@ -387,9 +768,10 @@ class LifeRestartPlugin(Star):
     async def _send_achievements(self, event: AstrMessageEvent) -> None:
         state = self._sessions.get(self._session_key(event))
         if not state or state.get("stage") != "done":
-            await event.send(MessageChain([Plain("先走完一生，才能看成就。")]))
+            await event.send(MessageChain([Plain("你还没有完成一局，先走完一生才能看成就。")]))
             return
         life = state["life"]
+        name = state.get("name") or "你"
         hits = []
         for a in self._achievements.values():
             cond = str(a.get("condition") or "").strip()
@@ -401,9 +783,9 @@ class LifeRestartPlugin(Star):
             except Exception:
                 continue
         if not hits:
-            text = "## 本世成就\n\n这一世没有触发成就。"
+            text = f"## 本世成就\n\n**玩家：{name}**\n\n这一世没有触发成就。"
         else:
-            text = "## 本世成就\n\n" + "\n".join(
+            text = f"## 本世成就\n\n**玩家：{name}**\n\n" + "\n".join(
                 f"- **{a.get('name')}**：{a.get('description', '')}" for a in hits[:20]
             )
         await self._send_card(event, text)
@@ -424,24 +806,84 @@ class LifeRestartPlugin(Star):
             except Exception:
                 data = {}
         action = str(data.get("lr") or "")
+        if action not in ("direct", "start", "stats", "achv"):
+            state = self._sessions.get(self._session_key(event))
+            if not state or str(state.get("owner_id") or "") != str(event.get_sender_id()):
+                return
+            if action in ("talent", "alloc", "begin", "retalent", "realloc", "confirm"):
+                if str(data.get("g") or "") != str(state.get("gid") or ""):
+                    return
         if action == "direct":
             await self._direct_image(event)
         elif action == "start":
             await self._start_interactive(event)
         elif action == "talent":
-            await self._on_talent(event, int(data.get("id") or 0))
+            await self._on_talent(event, int(data.get("idx") if data.get("idx") is not None else data.get("id") or 0), notify=False)
         elif action == "alloc":
-            await self._on_alloc(event, str(data.get("k") or ""), int(data.get("d") or 0))
+            await self._on_alloc_value(event, int(data.get("v") or 0))
         elif action == "confirm":
             await self._on_confirm(event)
         elif action == "stats":
             await self._send_stats(event)
         elif action == "achv":
             await self._send_achievements(event)
+        elif action == "begin":
+            await self._run_life(event)
+        elif action == "retalent":
+            state = self._sessions.get(self._session_key(event))
+            if state:
+                state["selected"] = []
+                state["life"].talent.talents = []
+                state["alloc"] = {"CHR": 0, "INT": 0, "STR": 0, "MNY": 0}
+                state["alloc_index"] = 0
+                state["stage"] = "talent"
+                await self._send_talent_card(event)
+        elif action == "realloc":
+            state = self._sessions.get(self._session_key(event))
+            if state:
+                state["alloc"] = {"CHR": 0, "INT": 0, "STR": 0, "MNY": 0}
+                state["alloc_index"] = 0
+                state["stage"] = "alloc"
+                await self._send_alloc_card(event)
         elif action == "restart":
             await self._start_interactive(event)
+
+    @filter.event_message_type(EventMessageType.ALL)
+    async def on_life_number(self, event: AstrMessageEvent) -> None:
+        """互动阶段允许直接回复数字，不必点按钮。"""
+        state = self._sessions.get(self._session_key(event))
+        if not state:
+            return
+        stage = str(state.get("stage") or "")
+        if stage not in ("talent", "alloc"):
+            return
+        text = event.get_message_str().strip()
+        if not text:
+            return
+        nums = [int(x) for x in re.findall(r"\d+", text)]
+        if not nums:
+            return
+        event.stop_event()
+        if stage == "talent":
+            ok, msg = self._replace_talents(state, nums)
+            if not ok:
+                await event.send(MessageChain([Plain(msg)]))
+                return
+            await self._begin_alloc(event)
+        else:
+            if len(nums) != 4:
+                await event.send(MessageChain([Plain("请一次回复四个数字，例如：`5 5 5 5`（颜值、智力、体质、家境）。")]))
+                return
+            ok, msg = self._apply_alloc_values(state, nums, reset=True)
+            if not ok:
+                await event.send(MessageChain([Plain(msg)]))
+                return
+            if int(state.get("alloc_index", 0)) >= 4:
+                await self._send_confirm_card(event)
 
     @filter.command("重开", alias=['人生重来'])
     async def remake(self, event: AstrMessageEvent):
         """进入人生重来模式选择。"""
+        key = self._session_key(event)
+        self._origin_msg_ids[key] = str(getattr(event.message_obj, "message_id", "") or "")
         await self._send_mode_card(event)

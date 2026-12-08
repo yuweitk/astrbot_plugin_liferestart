@@ -35,6 +35,15 @@ def int_or(value, default=0):
         return default
 
 
+def first(pairs, key):
+    for k, v in pairs:
+        if k == key:
+            v = value(v)
+            if v is not None:
+                return v
+    return None
+
+
 def write(name: str, data):
     path = DATA / f"{name}.json"
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -47,22 +56,22 @@ def convert_talents():
     for r in data:
         if not r or r[0] is None:
             continue
-        d = dict(zip(hdr, r))
-        tid = str(d.get("$id"))
+        pairs = list(zip(hdr, r))
+        tid = str(first(pairs, "$id"))
         item = {
             "id": tid,
-            "name": str(d.get("name") or ""),
-            "description": str(d.get("description") or ""),
-            "grade": int_or(d.get("grade")),
+            "name": str(first(pairs, "name") or ""),
+            "description": str(first(pairs, "description") or ""),
+            "grade": int_or(first(pairs, "grade")),
         }
-        status = d.get("status")
-        if status not in (None, ""):
+        status = first(pairs, "status")
+        if status is not None:
             item["status"] = int_or(status)
-        cond = value(d.get("condition"))
+        cond = first(pairs, "condition")
         if cond:
             item["condition"] = str(cond)
         effects = {}
-        for key, val in d.items():
+        for key, val in pairs:
             if not key or not str(key).startswith("effect:"):
                 continue
             val = value(val)
@@ -71,12 +80,11 @@ def convert_talents():
         if effects:
             item["effect"] = effects
         exclusive = []
-        for key, val in d.items():
-            if key in ("exclusive",) or (key and str(key).startswith("exclude[]")):
+        for key, val in pairs:
+            if key == "exclusive" or (key and str(key).startswith("exclude[]")):
                 val = value(val)
                 if val is not None:
                     exclusive.append(str(val))
-        # exclusive 列可能是逗号/方括号列表
         expanded = []
         for x in exclusive:
             for part in x.replace("[", "").replace("]", "").split(","):
@@ -95,22 +103,22 @@ def convert_events():
     for r in data:
         if not r or r[0] is None:
             continue
-        d = dict(zip(hdr, r))
-        eid = int_or(d.get("$id"))
-        item = {"id": eid, "event": str(d.get("event") or "")}
-        post = value(d.get("postEvent"))
+        pairs = list(zip(hdr, r))
+        eid = int_or(first(pairs, "$id"))
+        item = {"id": eid, "event": str(first(pairs, "event") or "")}
+        post = first(pairs, "postEvent")
         if post:
             item["postEvent"] = str(post)
-        inc = value(d.get("include"))
-        exc = value(d.get("exclude"))
+        inc = first(pairs, "include")
+        exc = first(pairs, "exclude")
         if inc:
             item["include"] = str(inc)
         if exc:
             item["exclude"] = str(exc)
-        if value(d.get("NoRandom")):
+        if first(pairs, "NoRandom"):
             item["NoRandom"] = 1
         effects = {}
-        for key, val in d.items():
+        for key, val in pairs:
             if not key or not str(key).startswith("effect:"):
                 continue
             val = value(val)
@@ -119,7 +127,7 @@ def convert_events():
         if effects:
             item["effect"] = effects
         branches = []
-        for key, val in d.items():
+        for key, val in pairs:
             if key and str(key).startswith("branch[]"):
                 val = value(val)
                 if val is not None:
