@@ -150,7 +150,7 @@ class LifeRestartPlugin(Star):
             raise RuntimeError("QQ 官方 Bot API 未就绪")
         return api
 
-    async def _upload_image(self, event: AstrMessageEvent, img_path: str) -> str:
+    async def _upload_image(self, event: AstrMessageEvent, img_path: str) -> tuple[str, str]:
         data = Path(img_path).read_bytes()
         if len(data) > 10 * 1024 * 1024:
             raise RuntimeError("图片超过 10MB")
@@ -184,7 +184,22 @@ class LifeRestartPlugin(Star):
             self._media_route("POST", "/v2/media-images/complete"),
             json={"upload_id": prepare["upload_id"], "md5": etag},
         )
-        return str(done["url"])
+        return str(done["url"]), str(done.get("image_id") or "")
+
+    async def _delete_image(self, event: AstrMessageEvent, image_id: str) -> None:
+        """发送后删除临时素材，避免占满 QQ 素材库 100 张上限。"""
+        if not image_id:
+            return
+        try:
+            await self._bot_api(event)._http.request(
+                self._media_route(
+                    "DELETE",
+                    "/v2/media-images/{image_id}/delete",
+                    image_id=image_id,
+                )
+            )
+        except Exception as exc:
+            logger.warning(f"[人生重来] 临时素材 {image_id} 清理失败：{exc}")
 
     def _raw_keyboard(self, rows: list[list[dict]]) -> dict:
         from astrbot.core.platform.button_interaction import encode_button_callback
@@ -587,9 +602,10 @@ class LifeRestartPlugin(Star):
 
     async def _send_life_result(self, event: AstrMessageEvent, state: dict) -> None:
         life = state["life"]
+        image_id = ""
         try:
             image_path = await self._build_life_image(state)
-            image_url = await self._upload_image(event, image_path)
+            image_url, image_id = await self._upload_image(event, image_path)
             img_w = img_h = 0
             try:
                 from PIL import Image as PILImage
@@ -625,7 +641,11 @@ class LifeRestartPlugin(Star):
                 buttons,
                 reply_msg_id=str(state.get("origin_msg_id") or ""),
             )
+            if image_id:
+                asyncio.create_task(self._delete_image(event, image_id))
         except Exception as exc:
+            if image_id:
+                asyncio.create_task(self._delete_image(event, image_id))
             logger.error(f"[人生重来] 最终图文消息发送失败：{exc}")
 
     async def _run_life(self, event: AstrMessageEvent) -> None:
