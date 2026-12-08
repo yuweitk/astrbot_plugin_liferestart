@@ -109,13 +109,23 @@ class PropertyManager:
     def EVT(self) -> Set[int]:
         return self._base.event.triggered
 
+    # 这四项代表人的固有条件，不存在“负颜值/负体质”，最低到 0。
+    # SPR(快乐) 同理，LIF(生命)/AGE(年龄) 等不在此列，负数有实际含义。
+    CLAMPED_ATTRS = ('CHR', 'INT', 'STR', 'MNY', 'SPR')
+
     def apply(self, effect: Dict[str, int]):
         for key in effect:
             if key == "RDM":
                 k = ['CHR','INT','STR','MNY','SPR'][id(key) % 5]
                 setattr(self, k, getattr(self, k) + effect[key])
                 continue
+            if not hasattr(self, key):
+                continue
             setattr(self, key, getattr(self, key) + effect[key])
+        # 事件/天赋扣减后兜底归零，避免出现负的属性值
+        for attr in self.CLAMPED_ATTRS:
+            if getattr(self, attr) < 0:
+                setattr(self, attr, 0)
 
     def gensummary(self):
         summary = '==人生总结==\n\n'
