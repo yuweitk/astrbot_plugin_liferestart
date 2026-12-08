@@ -685,6 +685,15 @@ class LifeRestartPlugin(Star):
         state["running"] = True
         try:
             life.property.apply(alloc)
+            # 快照：这一世开局（分配后）的真实属性。
+            # 之后 life.run() 里的事件/天赋会持续改写 property，
+            # 若直接读 property 渲染“基础属性”，显示的会是寿终时的数值。
+            state["base_props"] = {
+                "CHR": life.property.CHR,
+                "INT": life.property.INT,
+                "STR": life.property.STR,
+                "MNY": life.property.MNY,
+            }
             state["events"] = list(life.run())
             state["stage"] = "done"
             await self._send_life_result(event, state)
@@ -718,11 +727,17 @@ class LifeRestartPlugin(Star):
         for i, t in enumerate(life.talent.talents, 1):
             text += f"{i}. 天赋：【{t.name}】\n   效果：{t.desc}\n\n"
         text += "【基础属性】\n--------------------------------\n"
+        bp = state.get("base_props") or {
+            "CHR": life.property.CHR,
+            "INT": life.property.INT,
+            "STR": life.property.STR,
+            "MNY": life.property.MNY,
+        }
         text += (
-            f"颜值：{life.property.CHR}\n"
-            f"智力：{life.property.INT}\n"
-            f"体质：{life.property.STR}\n"
-            f"家境：{life.property.MNY}\n\n"
+            f"颜值：{bp['CHR']}\n"
+            f"智力：{bp['INT']}\n"
+            f"体质：{bp['STR']}\n"
+            f"家境：{bp['MNY']}\n\n"
         )
         text += "【人生经历】\n================================\n"
         text += "\n\n".join(
@@ -744,11 +759,17 @@ class LifeRestartPlugin(Star):
         for i, t in enumerate(life.talent.talents, 1):
             header += f"{i}. 天赋：【{t.name}】\n   效果：{t.desc}\n\n"
         header += "【基础属性】\n--------------------------------\n"
+        bp = state.get("base_props") or {
+            "CHR": life.property.CHR,
+            "INT": life.property.INT,
+            "STR": life.property.STR,
+            "MNY": life.property.MNY,
+        }
         header += (
-            f"颜值：{life.property.CHR}\n"
-            f"智力：{life.property.INT}\n"
-            f"体质：{life.property.STR}\n"
-            f"家境：{life.property.MNY}\n\n"
+            f"颜值：{bp['CHR']}\n"
+            f"智力：{bp['INT']}\n"
+            f"体质：{bp['STR']}\n"
+            f"家境：{bp['MNY']}\n\n"
         )
         header += "【人生经历】\n================================\n"
         left = header + "\n\n".join(
