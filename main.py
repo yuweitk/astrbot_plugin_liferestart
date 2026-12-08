@@ -35,6 +35,7 @@ class LifeRestartPlugin(Star):
 
         self._sessions: dict[str, dict] = {}
         self._origin_msg_ids: dict[str, str] = {}
+        self._origin_names: dict[str, str] = {}
         self._achievements: dict[str, dict] = {}
         try:
             with open(os.path.join(self.data_dir, "achievement.json"), encoding="utf8") as fp:
@@ -344,7 +345,7 @@ class LifeRestartPlugin(Star):
                 "events": list(life.run()),
                 "selected": list(life.talent.talents),
                 "stage": "done",
-                "name": event.get_sender_name() or "你",
+                "name": self._origin_names.get(key) or event.get_sender_name() or "你",
                 "owner_id": str(event.get_sender_id()),
                 "gid": uuid.uuid4().hex[:8],
                 "origin_msg_id": self._origin_msg_ids.get(key, ""),
@@ -367,7 +368,7 @@ class LifeRestartPlugin(Star):
             "alloc": {"CHR": 0, "INT": 0, "STR": 0, "MNY": 0},
             "alloc_index": 0,
             "stage": "talent",
-            "name": event.get_sender_name() or "你",
+            "name": self._origin_names.get(key) or event.get_sender_name() or "你",
             "owner_id": str(event.get_sender_id()),
             "gid": uuid.uuid4().hex[:8],
             "origin_msg_id": self._origin_msg_ids.get(key, ""),
@@ -669,7 +670,7 @@ class LifeRestartPlugin(Star):
     def _format_life(self, state: dict) -> str:
         life = state["life"]
         name = state.get("name", "你") or "你"
-        text = "你的命运正在重启....\n================================\n\n"
+        text = f"{name}的命运正在重启....\n================================\n\n"
         text += f"{name}本次重生的基本信息如下：\n\n【你的天赋】\n--------------------------------\n"
         for i, t in enumerate(life.talent.talents, 1):
             text += f"{i}. 天赋：【{t.name}】\n   效果：{t.desc}\n\n"
@@ -695,7 +696,7 @@ class LifeRestartPlugin(Star):
         name = state.get("name", "你") or "你"
         rows = state.get("events") or []
         mid = max(1, len(rows) // 2)
-        header = "你的命运正在重启....\n================================\n\n"
+        header = f"{name}的命运正在重启....\n================================\n\n"
         header += f"{name}本次重生的基本信息如下：\n\n【你的天赋】\n--------------------------------\n"
         for i, t in enumerate(life.talent.talents, 1):
             header += f"{i}. 天赋：【{t.name}】\n   效果：{t.desc}\n\n"
@@ -886,4 +887,5 @@ class LifeRestartPlugin(Star):
         """进入人生重来模式选择。"""
         key = self._session_key(event)
         self._origin_msg_ids[key] = str(getattr(event.message_obj, "message_id", "") or "")
+        self._origin_names[key] = event.get_sender_name() or "你"
         await self._send_mode_card(event)
