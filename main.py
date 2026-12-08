@@ -25,6 +25,20 @@ from .image_hosting import (
     upload_with_fallback,
 )
 
+QQ_PLATFORMS = {"qq_official", "qq_official_webhook"}
+
+
+def _is_qq_c2c(event) -> bool:
+    """QQ 官方机器人 + 私聊场景：这种会话不允许 <@openid>"""
+    try:
+        if event.get_platform_name() not in QQ_PLATFORMS:
+            return False
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        return raw is not None and not getattr(raw, "group_openid", None)
+    except Exception:
+        return False
+
+
 @register("liferestart", "AstrBot", "人生重开模拟器", "1.1.0")
 class LifeRestartPlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -43,6 +57,8 @@ class LifeRestartPlugin(Star):
             raise
 
         self._sessions: dict[str, dict] = {}
+        # 本插件自己生成的临时图片，发完就删，否则 /tmp 会一直堆积
+        self._temp_files: set[str] = set()
         self._origin_msg_ids: dict[str, str] = {}
         self._origin_names: dict[str, str] = {}
         self._achievements: dict[str, dict] = {}
@@ -127,7 +143,13 @@ class LifeRestartPlugin(Star):
 
     @staticmethod
     def _mention(event: AstrMessageEvent) -> str:
+        """群聊里 @ 一下发起人；私聊（C2C）不能带 at，否则 QQ 直接报错。
+
+        实测报错：botpy.errors.ServerError: C2C消息不支持qqbot-at-user
+        """
         try:
+            if _is_qq_c2c(event):
+                return ""
             return f"<@{event.get_sender_id()}>"
         except Exception:
             return ""
@@ -314,6 +336,10 @@ class LifeRestartPlugin(Star):
                 raise RuntimeError("无法识别 QQ 会话场景")
             if passive_left and reply_key:
                 self._reply_counts[reply_key] = self._reply_counts.get(reply_key, 0) + 1
+                # 只保留最近 200 条计数，避免长期运行后无限膨胀
+                if len(self._reply_counts) > 200:
+                    for old_key in list(self._reply_counts)[:100]:
+                        self._reply_counts.pop(old_key, None)
         except Exception:
             raise
         try:
@@ -338,7 +364,16 @@ class LifeRestartPlugin(Star):
 
     def _new_life(self):
         life = Life()
-        life.setTalentHandler(lambda ts: random.choice(ts).id)
+
+        def _pick(talents):
+            # 只从「与已选天赋不互斥」的候选里挑；
+            # 原实现随机直选，撞上互斥就直接 return False，
+            # 导致「随缘一程」约 5% 概率报“初始化人生失败”。
+            chosen = life.talent.talents
+            safe = [t for t in talents if not any(t.isExclusiveWith(c) for c in chosen)]
+            return random.choice(safe or talents).id
+
+        life.setTalentHandler(_pick)
         life.setPropertyhandler(self.genp)
         return life
 
@@ -360,6 +395,7 @@ class LifeRestartPlugin(Star):
                     fd, out = tempfile.mkstemp(suffix=".jpg")
                     os.close(fd)
                     resized.save(out, quality=quality, optimize=True)
+                    self._temp_files.add(out)
                     if os.path.getsize(out) <= limit:
                         return out
             return path
@@ -374,12 +410,25 @@ class LifeRestartPlugin(Star):
             return
         self._sessions[key] = {"running": True}
         try:
-            life = self._new_life()
-            if not life.choose():
+            life = None
+            for _ in range(3):
+                candidate = self._new_life()
+                if candidate.choose():
+                    life = candidate
+                    break
+            if life is None:
                 await event.send(MessageChain([Plain("初始化人生失败，请稍后再试")]))
                 return
+            # 随机模式同样要快照开局属性，否则「基础属性」会显示寿终数值
+            base_props = {
+                "CHR": life.property.CHR,
+                "INT": life.property.INT,
+                "STR": life.property.STR,
+                "MNY": life.property.MNY,
+            }
             state = {
                 "life": life,
+                "base_props": base_props,
                 "events": list(life.run()),
                 "selected": list(life.talent.talents),
                 "stage": "done",
@@ -393,7 +442,9 @@ class LifeRestartPlugin(Star):
         except Exception as e:
             await event.send(MessageChain([Plain(f"发生错误：{e}")]))
         finally:
-            self._sessions[key]["running"] = False
+            sess = self._sessions.get(key)
+            if isinstance(sess, dict):
+                sess["running"] = False
 
     async def _start_interactive(self, event: AstrMessageEvent) -> None:
         life = self._new_life()
@@ -479,6 +530,10 @@ class LifeRestartPlugin(Star):
         state = self._sessions.get(self._session_key(event))
         if not state:
             await event.send(MessageChain([Plain("这一局已经结束，请重新发送「人生重来」。")]))
+            return
+        # 已经进入分配属性/确认阶段时，旧天赋卡上的按钮应失效，
+        # 否则会把已选天赋改少，但阶段仍停在 alloc，出现状态错乱。
+        if str(state.get("stage") or "") != "talent":
             return
         ok, msg = self._toggle_talent(state, idx)
         if not ok:
@@ -640,7 +695,7 @@ class LifeRestartPlugin(Star):
             logger.info(f"[人生重来] 图片已上传：{image_url[:36]}… {img_w}x{img_h}")
             md_image = f"![人生轨迹 #{img_w}px #{img_h}px]({image_url})"
             mention_id = str(state.get("owner_id") or event.get_sender_id() or "")
-            mention = f"<@{mention_id}>" if mention_id else ""
+            mention = f"<@{mention_id}>" if (mention_id and not _is_qq_c2c(event)) else ""
             content = (
                 f"{mention}\n\n"
                 f"## {state.get('name', '你')} 的人生已落幕\n\n"
@@ -670,6 +725,15 @@ class LifeRestartPlugin(Star):
             if image_id:
                 asyncio.create_task(self._delete_image(event, image_id))
             logger.error(f"[人生重来] 最终图文消息发送失败：{exc}")
+        finally:
+            # 图片已经上传到 QQ 素材/COS，本地临时文件可以删了
+            for path in list(self._temp_files):
+                try:
+                    if os.path.isfile(path) and path.startswith(tempfile.gettempdir()):
+                        os.remove(path)
+                except OSError:
+                    pass
+                self._temp_files.discard(path)
 
     async def _run_life(self, event: AstrMessageEvent) -> None:
         state = self._sessions.get(self._session_key(event))
@@ -805,6 +869,7 @@ class LifeRestartPlugin(Star):
         fd, out = tempfile.mkstemp(suffix=".jpg")
         os.close(fd)
         canvas.save(out, quality=85, optimize=True)
+        self._temp_files.add(out)
         return self._compress_image(out)
 
     async def _send_stats(self, event: AstrMessageEvent) -> None:
@@ -924,6 +989,13 @@ class LifeRestartPlugin(Star):
             return
         text = event.get_message_str().strip()
         if not text:
+            return
+        # 必须是「纯数字」消息（允许空格/逗号/斜杠分隔）。
+        # 原实现只要句子里有数字就吞掉并 stop_event，
+        # 群友随口一句“今天出了 3 个金”就会被当成选天赋，还会挡住其他插件。
+        if not re.fullmatch(r"[\d\s,，、+/]+", text):
+            return
+        if str(state.get("owner_id") or "") != str(event.get_sender_id()):
             return
         nums = [int(x) for x in re.findall(r"\d+", text)]
         if not nums:

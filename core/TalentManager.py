@@ -44,7 +44,15 @@ class TalentManager:
                 yield talent
 
     def updateTalentProp(self):
-        self._base.property.total += sum(t.status for t in self.talents)
+        """按当前天赋重算可分配点数（幂等）。
+
+        原实现是 `total += sum(status)`，玩家点「重选天赋」后再选一次，
+        点数会被重复累加，导致「属性点永远分配不完」。
+        """
+        base = getattr(self._base.property, "BASE_TOTAL", 20)
+        # 负 status 天赋（如「急了急了」-20）叠加后可能算出负数总点数，
+        # 那样玩家永远分配不完，直接卡死。这里兜底到 0。
+        self._base.property.total = max(0, base + sum(t.status for t in self.talents))
 
     def updateTalent(self) -> Iterator[str]:
         for t in self.talents:

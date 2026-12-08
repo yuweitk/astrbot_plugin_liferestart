@@ -82,6 +82,9 @@ sum_data = {
 
 class PropertyManager:
 
+    # 可分配属性点的基数（不含天赋 status 加成）
+    BASE_TOTAL = 20
+
     def __init__(self, base):
         self._base = base
         self.CHR = 0 # 颜值 charm CHR
@@ -93,7 +96,7 @@ class PropertyManager:
         self.AGE = -1
         self.LIF = 1 # hp
         
-        self.total = 20
+        self.total = self.BASE_TOTAL
 
         self.TMS = 1
         self.AVT = []
