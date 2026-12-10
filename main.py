@@ -573,6 +573,24 @@ class LifeRestartPlugin(Star):
         elif notify:
             await self._send_talent_card(event)
 
+    @staticmethod
+    def _talent_point_bonus(life) -> tuple[int, list[tuple[str, int]]]:
+        """汇总天赋对「可分配点数」的影响。
+
+        只有带 status 字段的天赋会加减可分配点数（184 个里仅 10 个），
+        其余天赋的 effect 是直接改初始属性，跟点数无关，不能混在一起说。
+        返回 (加成总和, [(天赋名, 加成), ...])，只含 status != 0 的。
+        """
+        items: list[tuple[str, int]] = []
+        for talent in getattr(getattr(life, "talent", None), "talents", []) or []:
+            try:
+                status = int(getattr(talent, "status", 0) or 0)
+            except (TypeError, ValueError):
+                status = 0
+            if status != 0:
+                items.append((str(getattr(talent, "name", "") or "未名天赋"), status))
+        return sum(value for _, value in items), items
+
     async def _begin_alloc(self, event: AstrMessageEvent) -> None:
         state = self._sessions.get(self._session_key(event))
         if not state:
@@ -595,6 +613,15 @@ class LifeRestartPlugin(Star):
         idx = int(state.get("alloc_index", 0))
         name = state.get("name") or "你"
         labels = [("CHR", "颜值"), ("INT", "智力"), ("STR", "体质"), ("MNY", "家境")]
+
+        # 总点数为 0：多半是选了「急了急了」这类扣光点数的天赋。
+        # 逐个点四次 0 没有意义，直接把四项都置 0 并跳到确认卡。
+        if total <= 0 and used == 0:
+            for key, _label in labels:
+                alloc[key] = 0
+            state["alloc_index"] = len(labels)
+            await self._send_alloc_zero_card(event)
+            return
         if idx >= len(labels):
             if used == total:
                 await self._send_confirm_card(event)
@@ -603,11 +630,23 @@ class LifeRestartPlugin(Star):
         rest = len(labels) - idx - 1
         min_value = max(0, left - ATTR_MAX * rest)
         max_value = min(ATTR_MAX, left)
+
+        # 把「天赋加成」写成明细，玩家才知道点数为什么变少/变多
+        base_total = getattr(life.property, "BASE_TOTAL", 20)
+        bonus, bonus_items = self._talent_point_bonus(life)
+        if bonus_items:
+            detail = "、".join(
+                f"{talent_name} {value:+d}" for talent_name, value in bonus_items
+            )
+            bonus_note = f"（基础 {base_total} · 天赋加成 {bonus:+d}：{detail}）"
+        else:
+            bonus_note = f"（基础 {base_total}，本局天赋不加不减）"
+
         lines = [
             "## 分配属性",
             "",
             f"**玩家：{name}**",
-            f"**可分配：{total} 点**（基础 20 + 天赋加成）",
+            f"**可分配：{total} 点**{bonus_note}",
             f"**剩余：{left} 点**",
             "",
             f"- 颜值：{alloc['CHR']}",
@@ -636,6 +675,58 @@ class LifeRestartPlugin(Star):
             ]
             if row_buttons:
                 rows.append(ActionRow(buttons=row_buttons))
+        await self._send_card(event, "\n".join(lines), rows)
+
+    async def _send_alloc_zero_card(self, event: AstrMessageEvent) -> None:
+        """总点数为 0 时的说明卡。
+
+        典型场景：玩家选了「急了急了」（初始可用点 -20），
+        四项属性只能全为 0。与其让玩家连点四次 0，不如直接说明并进入确认。
+        """
+        state = self._sessions.get(self._session_key(event))
+        if not state:
+            return
+        life = state["life"]
+        name = state.get("name") or "你"
+        base_total = getattr(life.property, "BASE_TOTAL", 20)
+        bonus, bonus_items = self._talent_point_bonus(life)
+
+        reason = ""
+        for talent_name, value in bonus_items:
+            if value <= 0 and base_total + bonus <= 0:
+                reason = talent_name
+                break
+        if not reason and bonus_items:
+            reason = bonus_items[0][0]
+
+        detail = "、".join(f"{n} {v:+d}" for n, v in bonus_items) or "无"
+        lines = [
+            "## 分配属性",
+            "",
+            f"**玩家：{name}**",
+            f"**可分配：{life.property.total} 点**（基础 {base_total} · 天赋加成 {bonus:+d}：{detail}）",
+            "",
+        ]
+        if reason:
+            lines.append(f"> ⚠️ 你选择的 **{reason}** 扣光了全部初始属性点，这一世四项属性均为 0。")
+        else:
+            lines.append("> ⚠️ 本局可分配点数为 0，四项属性均为 0。")
+        lines += [
+            "",
+            "- 颜值：0",
+            "- 智力：0",
+            "- 体质：0",
+            "- 家境：0",
+            "",
+            "属性为 0 时，这一世会明显更艰难。可以直接开始，也可以回去换一组天赋。",
+        ]
+        rows = [
+            ActionRow(buttons=[
+                self._button("就这样开始", "lr_begin", {"lr": "begin", "g": state["gid"]}, Button.Style.SUCCESS),
+                self._button("重选天赋", "lr_retalent", {"lr": "retalent", "g": state["gid"]}),
+            ]),
+        ]
+        state["stage"] = "confirm"
         await self._send_card(event, "\n".join(lines), rows)
 
     def _apply_alloc_value(self, state: dict, value: int) -> tuple[bool, str]:
@@ -697,6 +788,15 @@ class LifeRestartPlugin(Star):
         alloc = state["alloc"]
         p = life.property
         name = state.get("name") or "你"
+
+        base_total = getattr(p, "BASE_TOTAL", 20)
+        bonus, bonus_items = self._talent_point_bonus(life)
+        if bonus_items:
+            detail = "、".join(f"{n} {v:+d}" for n, v in bonus_items)
+            confirm_bonus_note = f"（基础 {base_total} · 天赋加成 {bonus:+d}：{detail}）"
+        else:
+            confirm_bonus_note = f"（基础 {base_total}，本局天赋不加不减）"
+
         text = (
             "## 确认这一世\n\n"
             f"**玩家：{name}**\n\n"
@@ -704,7 +804,8 @@ class LifeRestartPlugin(Star):
             + "、".join(t.name for t in state["selected"])
             + "\n\n**属性**\n"
             + f"颜值 **{alloc['CHR']}**　智力 **{alloc['INT']}**　体质 **{alloc['STR']}**　家境 **{alloc['MNY']}**\n\n"
-            + f"总点数：**{p.total}**（基础 20 + 天赋加成）\n\n"
+            + f"总点数：**{p.total}**{confirm_bonus_note}\n\n"
+            + ("⚠️ 没有可分配的初始属性点，四项属性均为 0。\n\n" if p.total <= 0 else "")
             + "确认后开始这一世；点错可以重选天赋或重分属性。"
         )
         rows = [
