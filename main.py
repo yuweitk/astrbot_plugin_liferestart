@@ -40,7 +40,12 @@ def _is_qq_c2c(event) -> bool:
 
 
 # 单个属性可分配的上限
-ATTR_MAX = 20
+# 单个属性可分配的上限：键盘容量是 5 行 × 5 个 = 25 个按钮，
+# 而 0 也算一个按钮，所以最大数字是 24（0~24 正好 25 个）。
+ATTR_MAX = 24
+
+# 内部键 → 中文名（报错提示用，避免向玩家显示 STR 这类代号）
+ATTR_CN = {"CHR": "颜值", "INT": "智力", "STR": "体质", "MNY": "家境"}
 
 # 属性按钮的固定行分组（闭区间），行顺序即展示顺序。
 # 第一行只有 0；其余每行 5 个：1-5 / 6-10 / 11-15 / 16-20。
@@ -185,6 +190,12 @@ class LifeRestartPlugin(Star):
         mention = self._mention(event)
         if mention and mention not in text:
             text = f"{mention}\n{text}"
+        # 按钮用法提示：QQ 官方有真按钮，其它平台只能打字，提示语必须区分
+        if rows:
+            if event.get_platform_name() in QQ_PLATFORMS:
+                text = f"{text}\n\n> 💡 直接**点击下方按钮**操作即可；按钮失效时回复对应文字"
+            else:
+                text = f"{text}\n\n> 💡 当前平台不支持按钮，请**回复对应文字**操作"
         chain = MessageChain(chain=[Plain(text)] + list(rows or []))
         chain.use_markdown(True)
         try:
@@ -630,6 +641,12 @@ class LifeRestartPlugin(Star):
         rest = len(labels) - idx - 1
         min_value = max(0, left - ATTR_MAX * rest)
         max_value = min(ATTR_MAX, left)
+        # 示例：把剩余点数平均分给剩下几项，让玩家直观看到"怎么点"
+        _rest_n = len(labels) - idx
+        _base = left // _rest_n if _rest_n else 0
+        example = " → ".join(
+            str(_base + (1 if i < left % _rest_n else 0)) for i in range(_rest_n)
+        )
 
         # 把「天赋加成」写成明细，玩家才知道点数为什么变少/变多
         base_total = getattr(life.property, "BASE_TOTAL", 20)
@@ -654,27 +671,24 @@ class LifeRestartPlugin(Star):
             f"- 体质：{alloc['STR']}",
             f"- 家境：{alloc['MNY']}",
             "",
-            f"依次分配：现在选 **{label}**（{min_value}~{max_value}）",
-            "也可以一次回复四个数字，例如总点数 20 时：`5 5 5 5`；点错可直接重发四个数字覆盖。",
+            "**就在这张卡上连点 4 次数字**，依次是："
+            "第 1 下→颜值，第 2 下→智力，第 3 下→体质，第 4 下→家境。",
+            "点 `0` 表示这一项不加。中途不会有新消息，点满 4 下才进入确认。",
         ]
-        # 属性单次可分配 0~20（总点数上限 20，负天赋会压低，正天赋可超过）。
-        # 按固定行分组排布；只生成当前真正可选的档位，避免给出点了会报错的按钮。
+        # 单组按钮：0 ~ 当前可分配上限，每行 5 个。
+        # 连点 4 次由 alloc_index 依次推进四项，全程不发新消息。
         rows: list[ActionRow] = []
-        for lo, hi in ATTR_ROW_GROUPS:
-            if hi < min_value or lo > max_value:
-                # 整段都不可选，整行不生成
-                continue
-            row_buttons = [
-                self._button(
-                    str(i),
-                    f"lr_av_{i}",
-                    {"lr": "alloc", "v": i, "g": state["gid"]},
-                    Button.Style.PRIMARY if i == 0 else Button.Style.DEFAULT,
-                )
-                for i in range(max(lo, min_value), min(hi, max_value) + 1)
-            ]
-            if row_buttons:
-                rows.append(ActionRow(buttons=row_buttons))
+        step_buttons = [
+            self._button(
+                str(v),
+                f"lr_av_{v}",
+                {"lr": "alloc", "v": v, "g": state["gid"]},
+                Button.Style.PRIMARY if v == 0 else Button.Style.DEFAULT,
+            )
+            for v in range(0, max_value + 1)
+        ]
+        for i in range(0, len(step_buttons), 5):
+            rows.append(ActionRow(buttons=step_buttons[i:i + 5]))
         await self._send_card(event, "\n".join(lines), rows)
 
     async def _send_alloc_zero_card(self, event: AstrMessageEvent) -> None:
@@ -741,8 +755,10 @@ class LifeRestartPlugin(Star):
         rest = len(labels) - idx - 1
         min_value = max(0, left - ATTR_MAX * rest)
         max_value = min(ATTR_MAX, left)
+        if total <= 0:
+            return False, "本局可用点数为 0，四项只能全为 0。"
         if value < min_value or value > max_value:
-            return False, f"当前 {labels[idx]} 只能选 {min_value}~{max_value}。"
+            return False, f"当前 {ATTR_CN.get(labels[idx], labels[idx])} 只能选 {min_value}~{max_value}。"
         alloc[key] = value
         state["alloc_index"] = idx + 1
         return True, ""
@@ -760,15 +776,38 @@ class LifeRestartPlugin(Star):
             rest = len(labels) - idx - 1
             min_value = max(0, left - ATTR_MAX * rest)
             max_value = min(ATTR_MAX, left)
+            if total <= 0:
+                return False, "本局可用点数为 0，四项只能全为 0。"
             if value < min_value or value > max_value:
-                return False, f"{labels[idx]} 只能选 {min_value}~{max_value}。"
+                return False, f"{ATTR_CN.get(labels[idx], labels[idx])} 只能选 {min_value}~{max_value}。"
             alloc[key] = value
             idx += 1
         state["alloc"] = alloc
         state["alloc_index"] = idx
         return True, ""
 
+    def _set_alloc_attr(self, state: dict, attr: str, value: int) -> tuple[bool, str]:
+        """直接设置某一项属性（四项各自独立，点完才推进）。"""
+        labels = ["CHR", "INT", "STR", "MNY"]
+        if attr not in labels:
+            return False, "没有这个属性。"
+        alloc = dict(state["alloc"])
+        total = state["life"].property.total
+        # 其余三项已占用的点数保持不变，只替换当前这一项
+        others = sum(v for k, v in alloc.items() if k != attr)
+        value = max(0, min(int(value), ATTR_MAX, total - others))
+        alloc[attr] = value
+        state["alloc"] = alloc
+        # 记录哪些项已经点过（0 也是合法选择）
+        done = set(state.get("alloc_done") or [])
+        done.add(attr)
+        state["alloc_done"] = done
+        # 四项都点过，才算分配完成
+        state["alloc_index"] = 4 if len(done) >= 4 else len(done)
+        return True, ""
+
     async def _on_alloc_value(self, event: AstrMessageEvent, value: int) -> None:
+        """连点分配：正常点击不发消息；点满 4 下才出确认卡；点数超出则报错提示。"""
         state = self._sessions.get(self._session_key(event))
         if not state:
             return
@@ -777,6 +816,19 @@ class LifeRestartPlugin(Star):
             await event.send(MessageChain([Plain(msg)]))
             return
         if int(state.get("alloc_index", 0)) >= 4:
+            await self._send_confirm_card(event)
+
+    async def _on_alloc_attr(self, event: AstrMessageEvent, attr: str, value: int) -> None:
+        """点某一行的按钮：只更新该项，不发新消息；四项齐了才发确认卡。"""
+        state = self._sessions.get(self._session_key(event))
+        if not state:
+            return
+        ok, msg = self._set_alloc_attr(state, attr, value)
+        if not ok:
+            await event.send(MessageChain([Plain(msg)]))
+            return
+        # 关键：中途不发送任何消息，避免连续刷屏；四项齐了才出确认卡
+        if len(state.get("alloc_done") or []) >= 4:
             await self._send_confirm_card(event)
 
     async def _send_confirm_card(self, event: AstrMessageEvent) -> None:
@@ -1096,7 +1148,11 @@ class LifeRestartPlugin(Star):
         elif action == "talent":
             await self._on_talent(event, int(data.get("idx") if data.get("idx") is not None else data.get("id") or 0), notify=False)
         elif action == "alloc":
-            await self._on_alloc_value(event, int(data.get("v") or 0))
+            attr = str(data.get("a") or "")
+            if attr:
+                await self._on_alloc_attr(event, attr, int(data.get("v") or 0))
+            else:
+                await self._on_alloc_value(event, int(data.get("v") or 0))
         elif action == "confirm":
             await self._on_confirm(event)
         elif action == "stats":
